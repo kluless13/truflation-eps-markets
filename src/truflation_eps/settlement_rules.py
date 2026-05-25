@@ -1,7 +1,7 @@
 """Settlement Rules §3 quorum logic — three-source agreement decision.
 
 For Mag 7 EPS markets, the composite settlement stream finalizes only when
-at least two of three primitive streams (EDGAR / FMP / Yahoo) return the
+at least two of three primitive streams (EDGAR / FMP / Finnhub) return the
 same value within $0.01. Pure function over three floats. Lives in the
 library so all callers (scripts, future daemon, audit tools) apply the
 exact same rule.
@@ -9,6 +9,20 @@ exact same rule.
 The committed value is whichever value the agreeing sources returned. No
 averaging. For full 3-of-3 agreement, the EDGAR value is treated as the
 canonical regulatory-primary reference.
+
+Source layer notes:
+  - EDGAR: XBRL `us-gaap/EarningsPerShareDiluted` for GAAP-settling
+    tickers; 8-K Item 2.02 / Exhibit 99.1 parse for non-GAAP-settling
+    tickers (NVDA, TSLA).
+  - FMP: `epsActual` from /stable/earnings, tracks press-release headline.
+  - Finnhub: /calendar/earnings, tracks LSEG/IBES consensus convention
+    (matches FMP for most tickers; diverges for GOOGL where IBES tracks
+    adjusted while press-release headlines GAAP — still resolves under
+    2-of-3 quorum via EDGAR + FMP agreement).
+
+This module previously named the third source "yahoo" while Yahoo Finance
+was the secondary; renamed to "finnhub" on May 25 2026 when the source
+swap landed.
 """
 from __future__ import annotations
 
@@ -21,7 +35,7 @@ TOLERANCE = 0.01
 def determine_quorum(
     edgar: Optional[float],
     fmp: Optional[float],
-    yahoo: Optional[float],
+    finnhub: Optional[float],
     tol: float = TOLERANCE,
 ) -> tuple[str, Optional[float]]:
     """Apply Settlement Rules §3 quorum logic to three EPS values.
@@ -29,13 +43,13 @@ def determine_quorum(
     Returns (outcome, committed_value).
 
     Outcomes:
-      - 'no_edgar'        — EDGAR side returned None (e.g. 8-K extractor miss,
-                            XBRL fetch error, or no 8-K Item 2.02 declared)
-      - 'all_3_agree'     — all three within ±tol of each other
-      - 'edgar_fmp_agree' — EDGAR and FMP agree; Yahoo diverges or absent
-      - 'edgar_yahoo_agree' — EDGAR and Yahoo agree; FMP diverges or absent
-      - 'fmp_yahoo_agree' — FMP and Yahoo agree; EDGAR diverges
-      - 'no_quorum'       — no two of the three agree within tol
+      - 'no_edgar'           — EDGAR side returned None (e.g. 8-K extractor
+                               miss, XBRL fetch error, or no 8-K Item 2.02)
+      - 'all_3_agree'        — all three within ±tol of each other
+      - 'edgar_fmp_agree'    — EDGAR and FMP agree; Finnhub diverges/absent
+      - 'edgar_finnhub_agree'— EDGAR and Finnhub agree; FMP diverges/absent
+      - 'fmp_finnhub_agree'  — FMP and Finnhub agree; EDGAR diverges
+      - 'no_quorum'          — no two of the three agree within tol
 
     Per Settlement Rules §3, the committed_value is the value the agreeing
     sources returned (no averaging). For 'all_3_agree' we return the EDGAR
@@ -46,18 +60,18 @@ def determine_quorum(
         return "no_edgar", None
 
     pairs = {
-        "edgar_fmp":    (fmp is not None and abs(edgar - fmp) <= tol),
-        "edgar_yahoo":  (yahoo is not None and abs(edgar - yahoo) <= tol),
-        "fmp_yahoo":    (fmp is not None and yahoo is not None
-                         and abs(fmp - yahoo) <= tol),
+        "edgar_fmp":     (fmp is not None and abs(edgar - fmp) <= tol),
+        "edgar_finnhub": (finnhub is not None and abs(edgar - finnhub) <= tol),
+        "fmp_finnhub":   (fmp is not None and finnhub is not None
+                          and abs(fmp - finnhub) <= tol),
     }
 
-    if pairs["edgar_fmp"] and pairs["edgar_yahoo"] and pairs["fmp_yahoo"]:
+    if pairs["edgar_fmp"] and pairs["edgar_finnhub"] and pairs["fmp_finnhub"]:
         return "all_3_agree", edgar
     if pairs["edgar_fmp"]:
         return "edgar_fmp_agree", edgar
-    if pairs["edgar_yahoo"]:
-        return "edgar_yahoo_agree", edgar
-    if pairs["fmp_yahoo"]:
-        return "fmp_yahoo_agree", fmp
+    if pairs["edgar_finnhub"]:
+        return "edgar_finnhub_agree", edgar
+    if pairs["fmp_finnhub"]:
+        return "fmp_finnhub_agree", fmp
     return "no_quorum", None

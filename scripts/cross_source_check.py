@@ -1,4 +1,4 @@
-"""Cross-source EPS verification — FMP vs EDGAR XBRL vs Yahoo Finance.
+"""Cross-source EPS verification — FMP vs EDGAR XBRL vs Finnhub.
 
 Goal:
   1. Pull max-history EPS for the Mag 7 from all three sources.
@@ -6,12 +6,18 @@ Goal:
   3. Join on (ticker, quarter_end) and flag any disagreement.
 
 Expected pattern:
-  - For AAPL/MSFT/GOOGL/AMZN/META: all three sources should return GAAP
-    diluted, all values agree within rounding tolerance.
-  - For NVDA + TSLA: FMP `epsActual` and Yahoo "Reported EPS" return the
+  - For AAPL/MSFT/GOOGL/AMZN/META: all three sources should return GAAP-
+    aligned diluted EPS, all values agree within rounding tolerance.
+  - For NVDA + TSLA: FMP `epsActual` and Finnhub `epsActual` return the
     non-GAAP headline; EDGAR XBRL returns GAAP only — a SYSTEMATIC, expected
-    divergence (this is what makes the case against settling on EDGAR for
-    those tickers).
+    divergence (this is what makes the case against settling on EDGAR XBRL
+    for those tickers; non-GAAP settlement uses edgar_8k_client instead).
+  - For GOOGL: Finnhub uses LSEG/IBES adjusted figure rather than the GAAP
+    press-release headline. Expect Finnhub-vs-EDGAR divergence; EDGAR + FMP
+    still agree.
+
+Source layer (as of May 25 2026): Finnhub replaces Yahoo Finance as the
+third primitive source.
 
 Run:
     uv run python scripts/cross_source_check.py
@@ -28,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from truflation_eps.fmp_client import FMPClient
 from truflation_eps.edgar_xbrl_client import EdgarXbrlClient
-from truflation_eps.yahoo_client import YahooClient
+from truflation_eps.finnhub_client import FinnhubClient
 
 
 MAG7 = ["AAPL", "MSFT", "GOOGL", "AMZN", "META", "NVDA", "TSLA"]
@@ -53,19 +59,19 @@ SPLIT_CUTOFF: dict[str, str] = {
 def main() -> None:
     fmp = FMPClient()
     edgar = EdgarXbrlClient()
-    yahoo = YahooClient()
+    finnhub = FinnhubClient()
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     out = Path(__file__).resolve().parents[1] / "results"
     out.mkdir(exist_ok=True)
 
     print("=" * 78)
-    print("Cross-source EPS verification — FMP vs EDGAR XBRL vs Yahoo Finance")
+    print("Cross-source EPS verification — FMP vs EDGAR XBRL vs Finnhub")
     print("=" * 78)
 
     fmp_rows: dict[str, list] = {}
     edgar_rows: dict[str, list] = {}
-    yahoo_rows: dict[str, list] = {}
+    finnhub_rows: dict[str, list] = {}
 
     # ─── 1. Pull max history from each source ─────────────────────────
     print("\n[1] Pulling history from each source...")
@@ -113,16 +119,16 @@ def main() -> None:
             print(f"  EDGAR  {sym:6} ERROR: {e}")
             edgar_rows[sym] = []
 
-        # Yahoo: from the earnings_dates table — Reported EPS field
+        # Finnhub: /calendar/earnings — announcement-date-keyed actuals
         try:
-            yahoo_rows[sym] = [
-                r for r in yahoo.earnings_dates(sym)
+            finnhub_rows[sym] = [
+                r for r in finnhub.earnings_calendar(sym)
                 if r.eps_actual is not None
             ]
-            print(f"  YAHOO  {sym:6} {len(yahoo_rows[sym]):>4} rows")
+            print(f"  FINN   {sym:6} {len(finnhub_rows[sym]):>4} rows")
         except Exception as e:
-            print(f"  YAHOO  {sym:6} ERROR: {e}")
-            yahoo_rows[sym] = []
+            print(f"  FINN   {sym:6} ERROR: {e}")
+            finnhub_rows[sym] = []
 
     # ─── 2. Depth report — how far back does each source go? ──────────
     print("\n" + "=" * 78)
@@ -130,23 +136,23 @@ def main() -> None:
     print("=" * 78)
     print(f"{'Ticker':8} {'FMP rows':>10} {'FMP earliest':>14} "
           f"{'EDGAR rows':>11} {'EDGAR earliest':>16} "
-          f"{'Yahoo rows':>11} {'Yahoo earliest':>16}")
+          f"{'Finn rows':>10} {'Finn earliest':>14}")
     depth_rows = []
     for sym in MAG7:
         f_rows = fmp_rows[sym]
         e_rows = edgar_rows[sym]
-        y_rows = yahoo_rows[sym]
+        n_rows = finnhub_rows[sym]
         f_earliest = min((r.date for r in f_rows), default="-")
         e_earliest = e_rows[0].quarter_end if e_rows else "-"
-        y_earliest = min((r.date for r in y_rows), default="-")
+        n_earliest = min((r.date for r in n_rows), default="-")
         print(f"{sym:8} {len(f_rows):>10} {f_earliest:>14} "
               f"{len(e_rows):>11} {e_earliest:>16} "
-              f"{len(y_rows):>11} {y_earliest:>16}")
+              f"{len(n_rows):>10} {n_earliest:>14}")
         depth_rows.append({
             "ticker": sym,
             "fmp_rows": len(f_rows), "fmp_earliest": f_earliest,
             "edgar_rows": len(e_rows), "edgar_earliest": e_earliest,
-            "yahoo_rows": len(y_rows), "yahoo_earliest": y_earliest,
+            "finnhub_rows": len(n_rows), "finnhub_earliest": n_earliest,
         })
 
     out_depth = out / f"cross_source_{stamp}_depth.csv"
@@ -158,8 +164,8 @@ def main() -> None:
 
     # ─── 3. Discrepancy join ──────────────────────────────────────────
     # Approach: index each source by (ticker, quarter_end approximate) and
-    # match within ±10 days because FMP uses *release date* and EDGAR uses
-    # *fiscal-quarter-end* — they're 3-6 weeks apart per ticker.
+    # match within ±60 days because FMP and Finnhub use *release date* while
+    # EDGAR uses *fiscal-quarter-end* — they're 3-6 weeks apart per ticker.
     print("\n" + "=" * 78)
     print("[3] Discrepancy detection — matching quarters across sources")
     print("=" * 78)
@@ -173,10 +179,10 @@ def main() -> None:
 
     for sym in MAG7:
         # Build a master index keyed by quarter_end (EDGAR's date semantics)
-        # then attach FMP and Yahoo by closest release-date match.
+        # then attach FMP and Finnhub by closest release-date match.
         e_rows = sorted(edgar_rows[sym], key=lambda r: r.quarter_end)
         f_rows = sorted(fmp_rows[sym], key=lambda r: r.date)
-        y_rows = sorted(yahoo_rows[sym], key=lambda r: r.date)
+        n_rows = sorted(finnhub_rows[sym], key=lambda r: r.date)
         cutoff = _to_date(SPLIT_CUTOFF[sym])
 
         for e in e_rows:
@@ -185,7 +191,7 @@ def main() -> None:
                 continue
             f_match = _closest_within_days(f_rows, qe, max_days=60,
                                            date_attr="date")
-            y_match = _closest_within_days(y_rows, qe, max_days=60,
+            n_match = _closest_within_days(n_rows, qe, max_days=60,
                                            date_attr="date")
 
             row = {
@@ -198,8 +204,8 @@ def main() -> None:
                 "fmp_val": (f_match.eps_actual if f_match
                             and f_match.eps_actual is not None else None),
                 "fmp_release_date": f_match.date if f_match else None,
-                "yahoo_val": y_match.eps_actual if y_match else None,
-                "yahoo_release_date": y_match.date if y_match else None,
+                "finnhub_val": n_match.eps_actual if n_match else None,
+                "finnhub_release_date": n_match.date if n_match else None,
             }
 
             # Discrepancy logic
@@ -208,15 +214,15 @@ def main() -> None:
                     and abs(row["fmp_val"] - row["edgar_val"]) > TOLERANCE):
                 disagreements.append(
                     f"FMP-vs-EDGAR Δ={row['fmp_val'] - row['edgar_val']:+.3f}")
-            if (row["yahoo_val"] is not None
-                    and abs(row["yahoo_val"] - row["edgar_val"]) > TOLERANCE):
+            if (row["finnhub_val"] is not None
+                    and abs(row["finnhub_val"] - row["edgar_val"]) > TOLERANCE):
                 disagreements.append(
-                    f"Yahoo-vs-EDGAR Δ={row['yahoo_val'] - row['edgar_val']:+.3f}")
+                    f"Finnhub-vs-EDGAR Δ={row['finnhub_val'] - row['edgar_val']:+.3f}")
             if (row["fmp_val"] is not None
-                    and row["yahoo_val"] is not None
-                    and abs(row["fmp_val"] - row["yahoo_val"]) > TOLERANCE):
+                    and row["finnhub_val"] is not None
+                    and abs(row["fmp_val"] - row["finnhub_val"]) > TOLERANCE):
                 disagreements.append(
-                    f"FMP-vs-Yahoo Δ={row['fmp_val'] - row['yahoo_val']:+.3f}")
+                    f"FMP-vs-Finnhub Δ={row['fmp_val'] - row['finnhub_val']:+.3f}")
 
             row["disagreements"] = "; ".join(disagreements) if disagreements else ""
             (discrepancies if disagreements else matches).append(row)
@@ -243,9 +249,9 @@ def main() -> None:
         for r in sym_discs:
             f_v = f"{r['fmp_val']:.3f}" if r['fmp_val'] is not None else "-"
             e_v = f"{r['edgar_val']:.3f}" if r['edgar_val'] is not None else "-"
-            y_v = f"{r['yahoo_val']:.3f}" if r['yahoo_val'] is not None else "-"
+            n_v = f"{r['finnhub_val']:.3f}" if r['finnhub_val'] is not None else "-"
             print(f"    {r['quarter_end']} ({r['fiscal_period']}) "
-                  f"FMP={f_v}  EDGAR={e_v}  Yahoo={y_v}  → {r['disagreements']}")
+                  f"FMP={f_v}  EDGAR={e_v}  Finn={n_v}  → {r['disagreements']}")
 
     # ─── 4. Write CSVs ────────────────────────────────────────────────
     out_unified = out / f"cross_source_{stamp}_unified.csv"

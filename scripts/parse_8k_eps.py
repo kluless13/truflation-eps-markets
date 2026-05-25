@@ -1,21 +1,27 @@
-"""Three-way check for non-GAAP-settling tickers: 8-K Ex-99.1 × FMP × Yahoo.
+"""Three-way check for non-GAAP-settling tickers: 8-K Ex-99.1 × FMP × Finnhub.
 
 For each non-GAAP-settling ticker (NVDA, TSLA), pulls recent earnings 8-Ks
 (Item 2.02), extracts non-GAAP diluted EPS from Exhibit 99.1, and compares
-against both FMP's `epsActual` and Yahoo's `Reported EPS` at $0.01 tolerance.
+against both FMP's `epsActual` and Finnhub's `/calendar/earnings` actual at
+$0.01 tolerance.
 
 Implements the Settlement Rules §3 quorum logic explicitly: classifies each
-filing as `all_3_agree` / `edgar_fmp_agree` / `edgar_yahoo_agree` /
-`fmp_yahoo_agree` / `no_quorum`. The EDGAR side is the 8-K Exhibit 99.1
+filing as `all_3_agree` / `edgar_fmp_agree` / `edgar_finnhub_agree` /
+`fmp_finnhub_agree` / `no_quorum`. The EDGAR side is the 8-K Exhibit 99.1
 extractor; this is the non-GAAP cousin of `cross_source_check.py` (which
 handles the GAAP-settling tickers via EDGAR XBRL).
 
-Validation result (5-year window, May 2021 → May 2026 — see test_historical
-notes in the README):
+Validation result (5-year window, May 2021 → May 2026 — see notes in the
+README):
   - TSLA: 12 of 12 earnings prints match exactly since July 2023
   - NVDA: 20 of 21 real earnings 8-Ks extracted correctly; 7 match FMP
     exactly post-June-2024-split; 13 historical divergences are pure
     split-adjustment artifact (FMP retro-adjusts, 8-K is immutable)
+
+Source layer (as of May 25 2026): Finnhub replaces Yahoo Finance as the
+third primitive source — Yahoo's `yfinance` scraper was unreliable. Finnhub
+free tier covers our use case (60 calls/min, US stocks, this endpoint
+included).
 
 Run:
     uv run python scripts/parse_8k_eps.py
@@ -41,9 +47,12 @@ from truflation_eps.edgar_8k_client import (  # noqa: E402
     Filing8K,
     html_to_text,
 )
+from truflation_eps.finnhub_client import (  # noqa: E402
+    FinnhubClient,
+    FinnhubEarningsRow,
+)
 from truflation_eps.fmp_client import EarningsRow, FMPClient  # noqa: E402
 from truflation_eps.settlement_rules import TOLERANCE, determine_quorum  # noqa: E402
-from truflation_eps.yahoo_client import YahooClient, YahooEarningsRow  # noqa: E402
 
 
 NON_GAAP_TICKERS = ["NVDA", "TSLA"]
@@ -65,17 +74,17 @@ class ExtractionResult:
     # FMP
     fmp_release_date: Optional[str]
     fmp_eps_actual: Optional[float]
-    delta_8k_fmp: Optional[float]
-    # Yahoo
-    yahoo_release_date: Optional[str]
-    yahoo_eps_actual: Optional[float]
-    delta_8k_yahoo: Optional[float]
-    delta_fmp_yahoo: Optional[float]
+    delta_edgar_fmp: Optional[float]
+    # Finnhub
+    finnhub_release_date: Optional[str]
+    finnhub_eps_actual: Optional[float]
+    delta_edgar_finnhub: Optional[float]
+    delta_fmp_finnhub: Optional[float]
     # Settlement Rules §3 quorum determination
     quorum_outcome: Optional[str]    # 'all_3_agree' | 'edgar_fmp_agree'
-                                     # | 'edgar_yahoo_agree' | 'fmp_yahoo_agree'
+                                     # | 'edgar_finnhub_agree' | 'fmp_finnhub_agree'
                                      # | 'no_quorum' | 'no_edgar'
-    settlement_value: Optional[float]   # the value committed under quorum, or None if no quorum
+    settlement_value: Optional[float]
 
 
 def closest_fmp_release(
@@ -102,18 +111,18 @@ def closest_fmp_release(
     return best
 
 
-def closest_yahoo_release(
-    yahoo_rows: list[YahooEarningsRow],
+def closest_finnhub_release(
+    rows: list[FinnhubEarningsRow],
     target_date_str: str,
     max_days: int = RELEASE_DATE_MAX_GAP_DAYS,
-) -> Optional[YahooEarningsRow]:
-    """Find the Yahoo row whose release date is nearest the 8-K filing date."""
+) -> Optional[FinnhubEarningsRow]:
+    """Find the Finnhub row whose announcement date is nearest the 8-K filing date."""
     try:
         target = date.fromisoformat(target_date_str)
     except ValueError:
         return None
     best, best_gap = None, None
-    for r in yahoo_rows:
+    for r in rows:
         if r.eps_actual is None:
             continue
         try:
@@ -142,7 +151,7 @@ def context_around_non_gaap(text: str, max_snippets: int = 3,
 def main() -> None:
     edgar = Edgar8KClient()
     fmp = FMPClient()
-    yahoo = YahooClient()
+    finnhub = FinnhubClient()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     out_dir = Path(__file__).resolve().parents[1] / "results"
     out_dir.mkdir(exist_ok=True)
@@ -154,7 +163,7 @@ def main() -> None:
         debug_f.write(msg + "\n")
 
     print("=" * 78)
-    print("8-K Exhibit 99.1 non-GAAP EPS extraction vs FMP epsActual")
+    print("8-K Exhibit 99.1 non-GAAP EPS extraction vs FMP × Finnhub")
     print(f"Tickers: {', '.join(NON_GAAP_TICKERS)}  ·  "
           f"quarters: {QUARTERS_TO_CHECK}  ·  tolerance: ${TOLERANCE:.2f}")
     print("=" * 78)
@@ -172,10 +181,10 @@ def main() -> None:
 
         fmp_history = fmp.historical_earnings(symbol, limit=20)
         try:
-            yahoo_history = yahoo.earnings_dates(symbol)
+            finnhub_history = finnhub.earnings_calendar(symbol)
         except Exception as e:
-            print(f"  Yahoo fetch failed: {e}")
-            yahoo_history = []
+            print(f"  Finnhub fetch failed: {e}")
+            finnhub_history = []
 
         for filing in filings:
             print(f"\n  filed {filing.filing_date} "
@@ -215,25 +224,25 @@ def main() -> None:
                 print(f"    non-GAAP diluted EPS = ${val:.2f}  ({method})")
 
             fmp_match = closest_fmp_release(fmp_history, filing.filing_date)
-            yahoo_match = closest_yahoo_release(yahoo_history, filing.filing_date)
+            finnhub_match = closest_finnhub_release(finnhub_history, filing.filing_date)
 
             fmp_val = fmp_match.eps_actual if fmp_match else None
-            yahoo_val = yahoo_match.eps_actual if yahoo_match else None
+            finnhub_val = finnhub_match.eps_actual if finnhub_match else None
 
-            delta_8k_fmp = (round(val - fmp_val, 4)
-                            if val is not None and fmp_val is not None else None)
-            delta_8k_yahoo = (round(val - yahoo_val, 4)
-                              if val is not None and yahoo_val is not None else None)
-            delta_fmp_yahoo = (round(fmp_val - yahoo_val, 4)
-                               if fmp_val is not None and yahoo_val is not None else None)
+            d_ef = (round(val - fmp_val, 4)
+                    if val is not None and fmp_val is not None else None)
+            d_efin = (round(val - finnhub_val, 4)
+                      if val is not None and finnhub_val is not None else None)
+            d_ffin = (round(fmp_val - finnhub_val, 4)
+                      if fmp_val is not None and finnhub_val is not None else None)
 
-            outcome, committed = determine_quorum(val, fmp_val, yahoo_val)
+            outcome, committed = determine_quorum(val, fmp_val, finnhub_val)
 
             # Pretty-print all three values + quorum outcome
             f_str = f"${fmp_val:.2f}" if fmp_val is not None else "  -  "
-            y_str = f"${yahoo_val:.2f}" if yahoo_val is not None else "  -  "
+            fn_str = f"${finnhub_val:.2f}" if finnhub_val is not None else "  -  "
             v_str = f"${val:.2f}" if val is not None else "  -  "
-            print(f"    8K={v_str}  FMP={f_str}  Yahoo={y_str}  → {outcome}")
+            print(f"    8K={v_str}  FMP={f_str}  Finnhub={fn_str}  → {outcome}")
 
             rows.append(ExtractionResult(
                 ticker=symbol,
@@ -246,16 +255,16 @@ def main() -> None:
                 exhibit_filename=exhibit,
                 fmp_release_date=fmp_match.date if fmp_match else None,
                 fmp_eps_actual=fmp_val,
-                delta_8k_fmp=delta_8k_fmp,
-                yahoo_release_date=yahoo_match.date if yahoo_match else None,
-                yahoo_eps_actual=yahoo_val,
-                delta_8k_yahoo=delta_8k_yahoo,
-                delta_fmp_yahoo=delta_fmp_yahoo,
+                delta_edgar_fmp=d_ef,
+                finnhub_release_date=finnhub_match.date if finnhub_match else None,
+                finnhub_eps_actual=finnhub_val,
+                delta_edgar_finnhub=d_efin,
+                delta_fmp_finnhub=d_ffin,
                 quorum_outcome=outcome,
                 settlement_value=committed,
             ))
 
-    # Summary
+    # ─── Summary ─────────────────────────────────────────────────────────
     print("\n" + "=" * 78)
     print("Summary")
     print("=" * 78)
@@ -266,17 +275,15 @@ def main() -> None:
 
     for ticker, ticker_rows in by_ticker.items():
         n = len(ticker_rows)
-        # Breakdown of quorum outcomes
         outcome_counts: dict[str, int] = {}
         for r in ticker_rows:
             outcome_counts[r.quorum_outcome or "—"] = (
                 outcome_counts.get(r.quorum_outcome or "—", 0) + 1
             )
-        # A "successful settlement" finalizes under any 2-of-3 agreement (or 3-of-3)
         finalized = sum(1 for r in ticker_rows
                         if r.quorum_outcome in {"all_3_agree", "edgar_fmp_agree",
-                                                "edgar_yahoo_agree",
-                                                "fmp_yahoo_agree"})
+                                                "edgar_finnhub_agree",
+                                                "fmp_finnhub_agree"})
         paused = sum(1 for r in ticker_rows if r.quorum_outcome == "no_quorum")
         no_extract = sum(1 for r in ticker_rows
                          if r.quorum_outcome == "no_edgar")
@@ -284,7 +291,7 @@ def main() -> None:
               f"no_extract={no_extract}")
         for outcome, count in sorted(outcome_counts.items(),
                                       key=lambda kv: -kv[1]):
-            print(f"           {outcome:18}  {count}")
+            print(f"           {outcome:20}  {count}")
 
     if rows:
         with csv_path.open("w", newline="") as f:
@@ -309,11 +316,11 @@ def _make_failure_row(symbol: str, filing: Filing8K, reason: str) -> ExtractionR
         exhibit_filename=None,
         fmp_release_date=None,
         fmp_eps_actual=None,
-        delta_8k_fmp=None,
-        yahoo_release_date=None,
-        yahoo_eps_actual=None,
-        delta_8k_yahoo=None,
-        delta_fmp_yahoo=None,
+        delta_edgar_fmp=None,
+        finnhub_release_date=None,
+        finnhub_eps_actual=None,
+        delta_edgar_finnhub=None,
+        delta_fmp_finnhub=None,
         quorum_outcome="no_edgar",
         settlement_value=None,
     )

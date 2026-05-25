@@ -1,6 +1,6 @@
 # truflation-eps-markets
 
-Proof-of-concept for range-based earnings-per-share (EPS) prediction markets, settled by a Truflation-signed EPS stream sourced from three independent primitive streams: SEC EDGAR, Financial Modeling Prep (FMP), and Yahoo Finance.
+Proof-of-concept for range-based earnings-per-share (EPS) prediction markets, settled by a Truflation-signed EPS stream sourced from three independent primitive streams: SEC EDGAR, Financial Modeling Prep (FMP), and Finnhub. (Yahoo Finance was the third source until May 25 2026; replaced because the unofficial `yfinance` endpoint was unreliable. Yahoo is still used internally as a release-timing source — see [§ Release timing](#release-timing--secondary-source).)
 
 **Scope: demonstrate that the data works and the divergence-halt rules hold.** This repo shows that (a) FMP exposes the three data inputs needed to run a range-based EPS market end-to-end, (b) σ-calibrated bucket construction produces sensible per-ticker boundaries on real historical data, and (c) three-source agreement at $0.01 tolerance is empirically achievable on Mag 7 prints (see [§ Cross-source verification](#cross-source-verification--divergence-halt-rules) below).
 
@@ -103,7 +103,7 @@ For non-GAAP-settling tickers (NVDA, TSLA), EDGAR's structured XBRL data carries
 
 ## Cross-source verification + divergence halt rules
 
-Each settlement market is fed by **three independent primitive streams** on TRUF.NETWORK: SEC EDGAR, FMP, and Yahoo Finance. The composite stream finalizes only when **at least two of the three return the same figure within $0.01** (the Settlement Rules §3 quorum). When no quorum is reached, the composite pauses and triggers manual review against the official earnings press release.
+Each settlement market is fed by **three independent primitive streams** on TRUF.NETWORK: SEC EDGAR, FMP, and Finnhub. The composite stream finalizes only when **at least two of the three return the same figure within $0.01** (the Settlement Rules §3 quorum). When no quorum is reached, the composite pauses and triggers manual review against the official earnings press release.
 
 ### EDGAR layer — two modalities depending on convention
 
@@ -117,40 +117,53 @@ The 8-K modality uses the SEC's `{accession}-index-headers.html` to look up Exhi
 ### Offline verification scripts
 
 - **`scripts/cross_source_check.py`** — pulls historical EPS from all three sources for the Mag 7, joins by quarter, reports pairwise deltas at $0.005 tolerance. Outputs three CSVs per run (`depth`, `unified`, `discrepancies-only`). Currently uses EDGAR XBRL only (the GAAP modality); for NVDA/TSLA this will systematically diverge by the GAAP-vs-non-GAAP convention gap, which is the structural reason the per-ticker settlement convention table above exists. Baseline run committed at [`results/cross_source_baseline_unified.csv`](results/cross_source_baseline_unified.csv).
-- **`scripts/parse_8k_eps.py`** — for non-GAAP-settling tickers (NVDA, TSLA), pulls the **most recent 4 quarters** of 8-K Exhibit 99.1, extracts non-GAAP diluted EPS via per-ticker regex extractors, and runs the full three-way check vs FMP `epsActual` and Yahoo `Reported EPS` at $0.01 tolerance. Each filing is classified by quorum outcome (`all_3_agree` / `edgar_fmp_agree` / `edgar_yahoo_agree` / `fmp_yahoo_agree` / `no_quorum` / `no_edgar`) per Settlement Rules §3. Fast spot-check.
-- **`scripts/validate_extractors.py`** — the **5-year (configurable) historical sweep** of the same three-way check, used to confirm the per-ticker extractors cover all press-release format variants in the validation window. Outputs one CSV with every filing row, every pairwise delta, and per-row quorum classification. This is the script that backs the 5-year extractor claim below.
+- **`scripts/parse_8k_eps.py`** — for non-GAAP-settling tickers (NVDA, TSLA), pulls the **most recent 4 quarters** of 8-K Exhibit 99.1, extracts non-GAAP diluted EPS via per-ticker regex extractors, and runs the full three-way check vs FMP `epsActual` and Finnhub `/calendar/earnings` at $0.01 tolerance. Each filing is classified by quorum outcome (`all_3_agree` / `edgar_fmp_agree` / `edgar_finnhub_agree` / `fmp_finnhub_agree` / `no_quorum` / `no_edgar`) per Settlement Rules §3. Fast spot-check.
+- **`scripts/validate_extractors.py`** — the **5-year (configurable) historical sweep** of the same three-way check, used to confirm the per-ticker extractors cover all press-release format variants in the validation window. Outputs one CSV with every filing row, every pairwise delta, and per-row quorum classification. This is the script that backs the 5-year extractor claim below. *Note: Finnhub free tier only returns ~1 quarter of historical data — older rows will resolve as `edgar_fmp_agree` rather than `all_3_agree`. See the "Finnhub coverage" note below.*
 
 The quorum logic itself (`determine_quorum`) lives in `src/truflation_eps/settlement_rules.py` — a single pure function over three floats, imported by both scripts so the rules are evaluated identically everywhere.
 
 ### Quorum outcomes and committed values
 
-`determine_quorum(edgar, fmp, yahoo)` maps three EPS values to one of six outcomes per Settlement Rules §3. No averaging — the committed value is whichever value the agreeing sources returned.
+`determine_quorum(edgar, fmp, finnhub)` maps three EPS values to one of six outcomes per Settlement Rules §3. No averaging — the committed value is whichever value the agreeing sources returned.
 
-| Outcome              | Meaning                                                          | Settles? | Committed value             |
-|----------------------|------------------------------------------------------------------|----------|-----------------------------|
-| `all_3_agree`        | All three within $0.01 — strongest case                          | Yes      | EDGAR (regulatory-primary)  |
-| `edgar_fmp_agree`    | EDGAR + FMP agree; Yahoo diverges or absent                      | Yes (2-of-3) | EDGAR                   |
-| `edgar_yahoo_agree`  | EDGAR + Yahoo agree; FMP diverges or absent                      | Yes (2-of-3) | EDGAR                   |
-| `fmp_yahoo_agree`    | FMP + Yahoo agree; EDGAR diverges                                | Yes (2-of-3) | FMP                     |
-| `no_quorum`          | No two of the three agree within $0.01                           | No — manual review | `None`            |
-| `no_edgar`           | EDGAR side returned None (no 8-K Ex-99.1, fetch error, missing)  | No — manual review | `None`            |
+| Outcome                | Meaning                                                          | Settles? | Committed value             |
+|------------------------|------------------------------------------------------------------|----------|-----------------------------|
+| `all_3_agree`          | All three within $0.01 — strongest case                          | Yes      | EDGAR (regulatory-primary)  |
+| `edgar_fmp_agree`      | EDGAR + FMP agree; Finnhub diverges or absent                    | Yes (2-of-3) | EDGAR                   |
+| `edgar_finnhub_agree`  | EDGAR + Finnhub agree; FMP diverges or absent                    | Yes (2-of-3) | EDGAR                   |
+| `fmp_finnhub_agree`    | FMP + Finnhub agree; EDGAR diverges                              | Yes (2-of-3) | FMP                     |
+| `no_quorum`            | No two of the three agree within $0.01                           | No — manual review | `None`            |
+| `no_edgar`             | EDGAR side returned None (no 8-K Ex-99.1, fetch error, missing)  | No — manual review | `None`            |
 
 The function has no I/O, no logging, no state — three floats in, a tuple out. Side effects (CSV writing, manual-review queuing, halt notifications) live in the scripts that call it.
+
+### Finnhub coverage — free tier vs paid tier
+
+Finnhub free tier (`/calendar/earnings`) returns **only ~1 quarter of historical data** per ticker regardless of the date-window requested, plus the next-scheduled future event. This is enough for the production-critical path (real-time settlement at announcement) but **not for the multi-year historical backtest**.
+
+| Use case | Free tier sufficient? |
+|---|---|
+| **Real-time settlement** — cron fires within hours of an earnings release and captures Finnhub's just-published actual | ✅ Yes — actuals appear within minutes of release and remain visible for at least several days |
+| **5-year historical backtest** — `validate_extractors.py` reconstructing 5 years of three-way agreement | ❌ No — older rows return Finnhub `None` and resolve as `edgar_fmp_agree` rather than `all_3_agree` |
+
+If full historical coverage matters for a specific reason (e.g., a deeper backtest or audit trail), Finnhub's paid tiers carry full history. **This is a company-level subscription decision, not a personal one** — the free tier handles the actual production load.
 
 ### Empirical validation (5-year window, May 2021 → May 2026)
 
 Reproducible end-to-end via `scripts/validate_extractors.py`. Per-row evidence (61 filings) committed at [`results/validate_extractors_baseline.csv`](results/validate_extractors_baseline.csv).
 
-**Checked the last 4 quarters per ticker (May 2025 → May 2026) — all aligned.** Every real earnings print resolves as `all_3_agree` (three sources independently agree within $0.01). Per-ticker breakdown across the full 5-year baseline:
+> **Baseline note:** the committed CSV was generated on May 13 2026 using the previous three-source stack (**Yahoo** as the third source, not Finnhub). It is preserved as the historical proof that the extractor handles format changes across years. Re-running today with Finnhub will show the same `extractor accuracy` numbers (extractor logic unchanged) but more `edgar_fmp_agree` outcomes (where the previous run had `all_3_agree` / `fmp_yahoo_agree`) because Finnhub free tier doesn't carry historical data. The labels-in-CSV reflect the May 13 run; column names in fresh runs are `edgar_fmp_agree` / `edgar_finnhub_agree` / `fmp_finnhub_agree`.
+
+**Checked the last 4 quarters per ticker (May 2025 → May 2026) — all aligned.** Every real earnings print resolves with a quorum (three sources independently agree within $0.01 on the latest reported quarter; older quarters degrade to `edgar_fmp_agree` because of the Finnhub coverage limit, not because of disagreement). Per-ticker breakdown across the full 5-year baseline (Yahoo-era run):
 
 | Ticker | Real earnings 8-Ks in window | Extractor accuracy | `all_3_agree` (post-split) | `fmp_yahoo_agree` (pre-split artifact) | `no_quorum` |
 |--------|-----------------------------:|-------------------:|---------------------------:|---------------------------------------:|------------:|
 | NVDA   | 21                           | 20/21              | 7                          | 11                                     | 2 \*\*      |
 | TSLA   | 12 (since July 2023)         | 12/12              | 12                         | 0                                      | 0           |
 
-\* Pre-split NVDA divergences are exclusively the **retroactive split-adjustment artifact**: the 8-K archive is immutable (as-filed at the time), while FMP and Yahoo retroactively split-adjust historical EPS to current units. The two retroactive adjustments produce the same value within rounding, so FMP and Yahoo agree with each other and the row resolves as `fmp_yahoo_agree`. Never relevant at the moment of release.
+\* Pre-split NVDA divergences are exclusively the **retroactive split-adjustment artifact**: the 8-K archive is immutable (as-filed at the time), while FMP and the third-source aggregator retroactively split-adjust historical EPS to current units. The two retroactive adjustments produce the same value within rounding, so FMP and the third source agree with each other and the row resolves as the FMP-third agreement outcome. Never relevant at the moment of release.
 
-\*\* The 2 NVDA `no_quorum` rows (Q2 + Q3 FY22, pre-July-2021-split) are FMP-vs-Yahoo split-adjustment rounding disagreements on values back-adjusted by 40×. Pure historical-rounding artifact. The 1 NO_EXTRACT was an off-cycle preliminary-results 8-K, not a real earnings release; the extractor correctly returned None.
+\*\* The 2 NVDA `no_quorum` rows (Q2 + Q3 FY22, pre-July-2021-split) are FMP-vs-third-source split-adjustment rounding disagreements on values back-adjusted by 40×. Pure historical-rounding artifact. The 1 NO_EXTRACT was an off-cycle preliminary-results 8-K, not a real earnings release; the extractor correctly returned None.
 
 This validates that **FMP's `epsActual` follows the press-release headline within $0.01 on every real earnings print in the validation window**.
 
@@ -162,19 +175,19 @@ This validates that **FMP's `epsActual` follows the press-release headline withi
 
 ### Three-way agreement status
 
-| Ticker subset                       | Three-way coverage (EDGAR × FMP × Yahoo)                                              | Script                          |
-|-------------------------------------|---------------------------------------------------------------------------------------|---------------------------------|
-| AAPL, MSFT, GOOGL, AMZN, META       | EDGAR XBRL × FMP × Yahoo, joined on quarter_end                                       | `scripts/cross_source_check.py` |
-| NVDA, TSLA                          | EDGAR 8-K Ex-99.1 × FMP × Yahoo, joined on release date, with quorum outcome per row  | `scripts/parse_8k_eps.py`       |
+| Ticker subset                       | Three-way coverage (EDGAR × FMP × Finnhub)                                              | Script                          |
+|-------------------------------------|-----------------------------------------------------------------------------------------|---------------------------------|
+| AAPL, MSFT, GOOGL, AMZN, META       | EDGAR XBRL × FMP × Finnhub, joined on quarter_end                                       | `scripts/cross_source_check.py` |
+| NVDA, TSLA                          | EDGAR 8-K Ex-99.1 × FMP × Finnhub, joined on release date, with quorum outcome per row  | `scripts/parse_8k_eps.py`       |
 
-**Empirical quorum result on the most recent 4 quarters per ticker** (`parse_8k_eps.py` fast spot-check, May 2025 → May 2026):
+**Empirical quorum result on the most recent 4 quarters per ticker** (`parse_8k_eps.py` fast spot-check, post-Finnhub-swap):
 
-| Ticker | Earnings 8-Ks tested | `all_3_agree` | `2-of-3 agree` | `no_quorum` | `no_edgar` |
-|--------|---------------------:|--------------:|---------------:|------------:|-----------:|
-| NVDA   | 4                    | 4             | 0              | 0           | 0          |
-| TSLA   | 2 (real) + 2 (delivery) | 2          | 0              | 0           | 2          |
+| Ticker | Earnings 8-Ks tested | `all_3_agree` (latest only) | `edgar_fmp_agree` (Finnhub missing) | `no_quorum` | `no_edgar` |
+|--------|---------------------:|----------------------------:|------------------------------------:|------------:|-----------:|
+| NVDA   | 4                    | 1                           | 3                                   | 0           | 0          |
+| TSLA   | 2 (real) + 2 (delivery) | 0                        | 2                                   | 0           | 2          |
 
-Every real earnings print resolves as `all_3_agree`. Delivery 8-Ks (TSLA's quarterly vehicle-delivery filings, which carry Item 2.02 but no EPS) correctly classify as `no_edgar` — the rule's natural pause state when the EDGAR side is missing.
+All 6 real earnings prints **finalize automatically** under the 2-of-3 quorum. The most recent NVDA quarter (May 20, 2026) resolves as `all_3_agree`; older quarters resolve as `edgar_fmp_agree` because Finnhub free tier doesn't carry historical data beyond ~1 quarter — see the [Finnhub coverage](#finnhub-coverage--free-tier-vs-paid-tier) note above. Delivery 8-Ks (TSLA's quarterly vehicle-delivery filings) correctly classify as `no_edgar`.
 
 ---
 
@@ -204,7 +217,8 @@ For any production market that needs to lock or settle relative to the actual re
 |------------------------------|---------------|--------------------------------------------------------------|------------------------------|-------|
 | **FMP `/stable/`**           | yes (paid)    | None                                                         | n/a                          | EPS values only; tracks press-release headline |
 | **NASDAQ public API**        | no            | `time-pre-market` / `time-after-hours` / `time-not-supplied` | ~95% upcoming, ~1% post-release | Stub-heavy; fallback only for upcoming events |
-| **Yahoo Finance (yfinance)** | no            | Full timezone-aware datetime                                 | 100%                         | Primary timing source; EPS values match FMP within rounding |
+| **Yahoo Finance (yfinance)** | no            | Full timezone-aware datetime                                 | 100%                         | Used as timing source only (BMO/AMC + scheduled_at). EPS-value role replaced by Finnhub in May 2026. |
+| **Finnhub `/calendar/earnings`** | yes (free) | `hour` (`bmo`/`amc`/`dmh`)                                  | 100% on current quarter; ~1 quarter of history on free tier | Third primitive source for the settlement quorum. Free tier sufficient for production. |
 | **SEC EDGAR**                | no            | 8-K acceptance timestamp (sub-second)                        | 100% (regulatory mandate)    | XBRL for GAAP tickers; 8-K Ex-99.1 for non-GAAP tickers |
 
 ### Yahoo output (one row per scheduled event)
@@ -241,7 +255,7 @@ All Mag 7 are AMC (after-market-close) reporters — typical for US large-cap te
 
 | Field                              | Primary                              | Fallback                          |
 |------------------------------------|--------------------------------------|-----------------------------------|
-| EPS estimate, actual, history      | FMP (paid, contractual)              | Yahoo (same values)               |
+| EPS estimate, actual, history      | FMP (paid, contractual)              | Finnhub (free, current-quarter)   |
 | EPS regulatory-primary reference   | **SEC EDGAR** (XBRL or 8-K Ex-99.1)  | —                                 |
 | Release date + time                | Yahoo                                | NASDAQ for upcoming events only   |
 | Cross-check on release day         | NASDAQ                               | —                                 |
@@ -252,7 +266,7 @@ All Mag 7 are AMC (after-market-close) reporters — typical for US large-cap te
 2. **ToS gray zone** — Yahoo's ToS technically prohibit commercial scraping. Most quant shops use it anyway and the underlying values aren't copyrightable, but a Truflation-signed stream sourcing from Yahoo deserves a legal sanity check before mainnet.
 3. **No SLA** — fine for a data-adapter spec, less fine for a settling daemon. A production deployment should treat Yahoo as a redundancy/observability source and persist the captured timestamp at announcement, not query it on the settlement path.
 
-Post-EDGAR addition, Yahoo is one of three quorum sources rather than a single point of failure. If Yahoo breaks on release day, settlement still finalizes via FMP + EDGAR agreement under the 2-of-3 rule.
+Post-Finnhub swap (May 25 2026), Yahoo is no longer in the settlement-quorum path — only the release-timing path. If Yahoo's timing endpoint breaks on release day, settlement is unaffected; only the timing metadata is.
 
 ---
 
@@ -366,7 +380,7 @@ What's demonstrated end-to-end:
 5. **Upcoming-earnings discovery matches estimates to dates and times** — FMP estimates joined with Yahoo Finance scheduled-release timestamps and BMO/AMC markers
 6. **Yahoo timing pull for the Mag 7** — 100% coverage, full timezone-aware datetimes, BMO/AMC classification
 7. **EDGAR as a third primitive source** — XBRL for GAAP-settling tickers, 8-K Exhibit 99.1 parsing for non-GAAP-settling tickers, both readable without an API key
-8. **Cross-source verification** — three-way agreement check at $0.01 tolerance, with empirical validation that FMP follows the press-release headline (5-year window, both NVDA + TSLA at 100% extractor accuracy on current-format releases)
+8. **Cross-source verification** — three-way agreement check at $0.01 tolerance (EDGAR × FMP × Finnhub), with empirical validation that FMP follows the press-release headline (5-year window, both NVDA + TSLA at 100% extractor accuracy on current-format releases)
 
 ---
 
@@ -380,8 +394,9 @@ truflation-eps-markets/
 ├── .gitignore
 ├── src/truflation_eps/
 │   ├── __init__.py
-│   ├── fmp_client.py             # FMP earnings-calendar + analyst-estimates + earnings
-│   ├── yahoo_client.py           # Yahoo Finance — release timing + EPS secondary
+│   ├── fmp_client.py             # FMP — primary EPS source (paid)
+│   ├── finnhub_client.py         # Finnhub — third EPS source for quorum (free tier sufficient)
+│   ├── yahoo_client.py           # Yahoo Finance — release-timing only (BMO/AMC, scheduled_at)
 │   ├── edgar_common.py           # Shared SEC EDGAR constants (User-Agent, Mag-7 CIK map)
 │   ├── edgar_xbrl_client.py      # GAAP-only XBRL EPS history (AAPL, MSFT, GOOGL, AMZN, META)
 │   ├── edgar_8k_client.py        # 8-K Item 2.02 / Exhibit 99.1 + non-GAAP extractors (NVDA, TSLA)
@@ -390,14 +405,14 @@ truflation-eps-markets/
 │   └── calendar.py               # earnings-date discovery + matched estimate + Yahoo timing
 ├── scripts/
 │   ├── probe_fmp.py              # end-to-end FMP + Yahoo demonstration
-│   ├── cross_source_check.py     # FMP × EDGAR XBRL × Yahoo three-way (GAAP tickers, offline)
-│   ├── parse_8k_eps.py           # 8-K Ex-99.1 × FMP × Yahoo three-way for NVDA/TSLA — last 4 quarters
-│   └── validate_extractors.py    # 8-K Ex-99.1 × FMP × Yahoo three-way for NVDA/TSLA — 5-year window
+│   ├── cross_source_check.py     # FMP × EDGAR XBRL × Finnhub three-way (GAAP tickers, offline)
+│   ├── parse_8k_eps.py           # 8-K Ex-99.1 × FMP × Finnhub three-way for NVDA/TSLA — last 4 quarters
+│   └── validate_extractors.py    # 8-K Ex-99.1 × FMP × Finnhub three-way for NVDA/TSLA — 5-year window
 ├── tests/
 └── results/                      # script outputs — CSVs per run
 ```
 
-Minimal by design. The three EDGAR / FMP / Yahoo source clients exist as primitive-stream adapters; cross-source verification + halt rules live in the offline scripts and are spec'd in the Settlement Rules doc. No production daemon yet — operationalization is the production implementation path.
+Minimal by design. EDGAR / FMP / Finnhub are the three settlement primitive streams; Yahoo is retained only for release-timing metadata (BMO/AMC marker). Cross-source verification + halt rules live in the offline scripts and are spec'd in the Settlement Rules doc. No production daemon yet — operationalization is the production implementation path.
 
 ---
 
