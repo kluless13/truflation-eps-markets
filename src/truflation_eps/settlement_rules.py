@@ -26,10 +26,42 @@ swap landed.
 """
 from __future__ import annotations
 
+from datetime import date
 from typing import Optional
 
 # Settlement Rules §3 tolerance, USD/share.
 TOLERANCE = 0.01
+
+
+def canonical_key(symbol: str, period_end_date_str: str) -> tuple[str, int, int]:
+    """Map a fiscal-period-end date to (symbol, calendar_year, calendar_quarter).
+
+    This is the canonical event identity for cross-source EPS reconciliation —
+    the key that two sources reporting on the same fiscal quarter will reduce
+    to even when their raw date strings differ.
+
+    Why this matters: FMP's `/stable/earnings` returns the announcement date
+    as its `date` field, while Yahoo's `earnings_history` returns the
+    fiscal-period-end. Naïve dict-key joins on raw date strings treat these
+    as two separate events. Both sources are describing the same fiscal
+    quarter — the canonical key reduces them to the same tuple.
+
+    Calendar-quarter keying avoids per-ticker fiscal-calendar lookups:
+    works the same for NVDA's Jan-ending fiscal, AAPL's Sep-ending fiscal,
+    and the calendar-quarter reporters (META/GOOGL/AMZN/TSLA).
+
+    Correctness check across known events:
+      NVDA Q1 FY27:  2026-04-26 → (NVDA, 2026, 2)  (Yahoo reports 2026-04-30 → same)
+      AAPL Q2 FY26:  2026-03-28 → (AAPL, 2026, 1)  (Yahoo reports 2026-03-31 → same)
+      META Q4 FY25:  2025-12-31 → (META, 2025, 4)  (Yahoo reports 2025-12-31 → same)
+
+    Supports the fix proposed for the trufnetwork/adapters issue
+    https://github.com/truflation/website/issues/3936 — the production
+    reconciler's dict-key union join breaks for the same reason this
+    function exists.
+    """
+    d = date.fromisoformat(period_end_date_str)
+    return (symbol, d.year, (d.month - 1) // 3 + 1)
 
 
 def determine_quorum(

@@ -33,6 +33,27 @@ class EarningsRow:
 
 
 @dataclass(frozen=True)
+class IncomeStatementRow:
+    """Minimal quarterly-income-statement row.
+
+    Captures only the fields needed for cross-source reconciliation via the
+    canonical-key approach (see `settlement_rules.canonical_key`). The full
+    FMP response carries ~40 income-statement line items; we ignore those
+    here and capture only the temporal/identity fields.
+
+    `filing_date` matches FMP's `/stable/earnings` `date` field exactly for
+    the same earnings event — that's the join column when enriching earnings
+    data with the fiscal-period-end.
+    """
+    symbol: str
+    period: str             # 'Q1' | 'Q2' | 'Q3' | 'Q4' | 'FY'
+    fiscal_year: Optional[int]
+    period_end_date: str    # ISO 'YYYY-MM-DD' — the actual fiscal-period-end
+    filing_date: str        # ISO 'YYYY-MM-DD' — matches FMP earnings announcement date
+    accepted_date: Optional[str]  # ISO datetime — SEC acceptance timestamp
+
+
+@dataclass(frozen=True)
 class AnalystEstimate:
     symbol: str
     quarter_end: str
@@ -100,6 +121,48 @@ class FMPClient:
             )
             for r in rows
         ]
+
+    def quarterly_income_statements(
+        self, symbol: str, limit: int = 8
+    ) -> list[IncomeStatementRow]:
+        """Quarterly income statements — `/stable/income-statement?period=quarter`.
+
+        Used to derive the `filing_date → period_end_date` mapping for the
+        canonical-key cross-source reconciliation pattern (see
+        `settlement_rules.canonical_key`).
+
+        Important timing detail (verified May 25 2026): this endpoint is
+        populated within hours of the 8-K earnings filing, not weeks later
+        when the 10-Q lands. e.g. NVDA Q1 FY27 (announced 2026-05-20) was
+        already in the endpoint 5 days later with `filingDate=2026-05-20`
+        matching the earnings announcement date exactly. So this is usable
+        at real-time-reconciliation time.
+
+        Returns rows newest-first. The full FMP response carries ~40
+        line-item fields; we capture only the temporal/identity ones needed
+        for reconciliation.
+        """
+        rows = self._get(
+            "income-statement",
+            {"symbol": symbol, "period": "quarter", "limit": limit},
+        )
+        if not isinstance(rows, list):
+            return []
+        out: list[IncomeStatementRow] = []
+        for r in rows:
+            try:
+                fiscal_year = int(r.get("fiscalYear")) if r.get("fiscalYear") else None
+            except (TypeError, ValueError):
+                fiscal_year = None
+            out.append(IncomeStatementRow(
+                symbol=r.get("symbol", symbol),
+                period=r.get("period", ""),
+                fiscal_year=fiscal_year,
+                period_end_date=r.get("date", ""),
+                filing_date=r.get("filingDate", ""),
+                accepted_date=r.get("acceptedDate"),
+            ))
+        return out
 
     def analyst_estimates(self, symbol: str,
                           period: str = "quarter",
